@@ -509,14 +509,27 @@ def test_a_port_that_cannot_be_read_is_footnoted_not_guessed():
           (inst.databases, "sudo" in inst.databases_error), (None, True))
 
 
-def test_config_port_is_what_the_files_set_and_nothing_else():
+def test_port_is_what_the_data_directory_records_and_nothing_else():
     with tempfile.TemporaryDirectory() as tmp:
-        conf = Path(tmp) / "postgresql.conf"
+        data = Path(tmp)
+        conf = data / "postgresql.conf"
         conf.write_text("#port = 5432\nmax_connections = 100\n")
         check("no port line is no port", g.read_port_from_config(conf), None)
         conf.write_text("port = 5433\n")
-        (Path(tmp) / "postgresql.auto.conf").write_text("port = '5434'\n")
+        (data / "postgresql.auto.conf").write_text("port = '5434'\n")
         check("ALTER SYSTEM wins", g.read_port_from_config(conf), 5434)
+
+        def running(port=None):
+            inst = g.PostgreSQLInstance(name="x", status=g.InstanceStatus.RUNNING,
+                                        data_directory=data, port=port)
+            g.set_port(inst)
+            return inst.port
+
+        # No postmaster.pid (a shutdown may just have removed it): the config
+        # does not say what a running server listens on.
+        check("running server, no pid file", running(), None)
+        (data / "postmaster.pid").write_text(f"4242\n{data}\n1765700000\n42421\n/tmp\n")
+        check("the live port beats a service file's", running(port=5433), 42421)
 
 
 def test_a_running_instance_reports_the_binary_it_runs_from():
@@ -528,18 +541,34 @@ def test_a_running_instance_reports_the_binary_it_runs_from():
         data.mkdir()
         (data / "postmaster.pid").write_text(f"4242\n{data}\n1765700000\n42421\n/tmp\n")
 
-        saved = (g.get_running_postgres_processes, g.find_pg_ctl)
+        (bin19 / "postgres").write_text("")
+        guessed = Path("/usr/local/postgresql-17.5/bin/pg_ctl")
+        managed = g.PostgreSQLInstance(name="managed", data_directory=Path("/srv/db"),
+                                       pg_ctl_path=guessed)
+
+        saved = (g.get_running_postgres_processes, g.find_pg_ctl, g.is_trusted_binary)
         g.get_running_postgres_processes = lambda: [
             {"pid": 4242, "data_dir": str(data), "port": None,
+             "executable": bin19 / "postgres"},
+            {"pid": 4343, "data_dir": "/srv/db", "port": None,
              "executable": bin19 / "postgres"}]
-        g.find_pg_ctl = lambda: Path("/usr/local/postgresql-17.5/bin/pg_ctl")
+        g.find_pg_ctl = lambda: guessed
         try:
-            [inst] = g.discover_process_instances([])
+            # The temporary directory sits in world-writable /tmp: the real
+            # check must refuse it, or sudo pgstatus would run its binaries.
+            [untrusted] = g.discover_process_instances([])
+            g.is_trusted_binary = lambda path: True
+            [inst] = g.discover_process_instances([managed])
         finally:
-            g.get_running_postgres_processes, g.find_pg_ctl = saved
+            (g.get_running_postgres_processes, g.find_pg_ctl,
+             g.is_trusted_binary) = saved
 
+    check("a writable install is not run", untrusted.pg_ctl_path, None)
+    check("and the instance says why", len(untrusted.notes), 1)
     check("pg_ctl is the running binary's", inst.pg_ctl_path, bin19 / "pg_ctl")
     check("port comes from postmaster.pid", inst.port, 42421)
+    check("a service-found instance gets its binary too",
+          managed.pg_ctl_path, bin19 / "pg_ctl")
 
 
 def main():

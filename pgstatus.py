@@ -584,13 +584,25 @@ def discover_process_instances(known_instances: list[PostgreSQLInstance]) -> lis
     Only adds instances not already found by other methods.
     """
     instances = []
-    known_data_dirs = {str(i.data_directory) for i in known_instances if i.data_directory}
+    known_by_dir = {str(i.data_directory): i for i in known_instances if i.data_directory}
+    known_data_dirs = set(known_by_dir)
 
     processes = get_running_postgres_processes()
 
     for proc in processes:
         data_dir = proc.get("data_dir")
-        if not data_dir or data_dir in known_data_dirs:
+        if not data_dir:
+            continue
+        if data_dir in known_data_dirs:
+            # Found already through its service: the process still names the
+            # binary it runs, which the service discovery had to guess.
+            known = known_by_dir.get(data_dir)
+            pg_ctl, untrusted = pg_ctl_of_process(proc)
+            if known and pg_ctl:
+                known.pg_ctl_path = pg_ctl
+            elif known and untrusted:
+                known.pg_ctl_path = None
+                known.notes.append(untrusted)
             continue
 
         data_path = Path(data_dir)
@@ -624,9 +636,11 @@ def discover_process_instances(known_instances: list[PostgreSQLInstance]) -> lis
 
         # The process names its own binary; any other pg_ctl is a guess that
         # misreports the version and the installation the instance runs from.
-        executable = proc.get("executable")
-        sibling = executable.parent / "pg_ctl" if executable else None
-        instance.pg_ctl_path = sibling if sibling and sibling.exists() else find_pg_ctl()
+        pg_ctl, untrusted = pg_ctl_of_process(proc)
+        if untrusted:
+            instance.notes.append(untrusted)
+        else:
+            instance.pg_ctl_path = pg_ctl or find_pg_ctl()
 
         instances.append(instance)
         known_data_dirs.add(data_dir)
@@ -989,29 +1003,76 @@ def read_port_from_config(config_file: Path) -> Optional[int]:
 
     port = None
     for path in (config_file, config_file.with_name("postgresql.auto.conf")):
-        if not path.exists():
+        try:
+            content = path.read_text()
+        except FileNotFoundError:
             continue
-        content = path.read_text()
         # Look for: port = 5432 (with optional quotes and comments)
         for match in re.finditer(r"^\s*port\s*=\s*['\"]?(\d+)['\"]?", content, re.MULTILINE):
             port = int(match.group(1))  # the last setting in a file wins
     return port
 
 
+def is_trusted_binary(path: Path) -> bool:
+    """True when the binary, and every directory above it, is owned by root or
+    by the user running pgstatus and writable by no one else.
+
+    pgstatus runs `postgres --version` and ldd on an instance's binary. The
+    path comes from the process table, which any user can fill with a process
+    named postgres; under sudo, running a binary from such a path would run
+    that user's code as root.
+    """
+    try:
+        current = path.resolve(strict=True)
+    except OSError:
+        return False
+    allowed = {0, os.geteuid()}
+    for p in (current, *current.parents):
+        try:
+            st = p.stat()
+        except OSError:
+            return False
+        if st.st_uid not in allowed or st.st_mode & 0o022:
+            return False
+    return True
+
+
+def pg_ctl_of_process(proc: dict) -> tuple[Optional[Path], Optional[str]]:
+    """The pg_ctl beside the binary a postmaster was started as.
+
+    Returns (path, None), or (None, reason) when it is unknown or not trusted.
+    """
+    executable = proc.get("executable")
+    if not executable:
+        return None, None
+    sibling = executable.parent / "pg_ctl"
+    if not sibling.exists():
+        return None, None
+    if not (is_trusted_binary(executable) and is_trusted_binary(sibling)):
+        return None, (f"Runs from {executable.parent}, which is writable by, or "
+                      f"owned by, another user; it was not run to read its version.")
+    return sibling, None
+
+
 def set_port(instance: "PostgreSQLInstance") -> None:
     """Set instance.port from what the data directory records, never a default.
 
-    A running server's port comes from postmaster.pid; a stopped one's from
-    its configuration. When the data directory cannot be read, the port is
-    left unset and the instance marked limited_access, which the output
-    reports as a footnote.
+    A running server's port comes from postmaster.pid, which overrides a port
+    preset from a service file (that file may have been edited since the
+    server started); its config files are never consulted, since a server
+    can be started with a port they do not show. A stopped server's port
+    comes from its configuration unless one is already set. When the data
+    directory cannot be read, the instance is marked limited_access, which
+    the output reports as a footnote.
     """
-    if instance.port is not None or not instance.data_directory:
+    if not instance.data_directory:
         return
     try:
         if instance.status == InstanceStatus.RUNNING:
-            instance.port = read_postmaster_port(instance.data_directory)
-        if instance.port is None:
+            live = read_postmaster_port(instance.data_directory)
+            if live is not None:
+                instance.port = live
+        elif instance.port is None:
             instance.port = read_port_from_config(
                 instance.config_file or instance.data_directory / "postgresql.conf")
     except PermissionError:
@@ -1024,10 +1085,10 @@ def read_postmaster_port(data_dir: Path) -> Optional[int]:
     None when there is no postmaster.pid or it has no port line. Raises
     PermissionError when it cannot be read.
     """
-    pid_file = data_dir / "postmaster.pid"
-    if not pid_file.exists():
+    try:
+        lines = (data_dir / "postmaster.pid").read_text().splitlines()
+    except FileNotFoundError:  # absent, or removed by a shutdown just now
         return None
-    lines = pid_file.read_text().splitlines()
     if len(lines) > 3 and lines[3].strip().isdigit():
         return int(lines[3].strip())
     return None
@@ -2281,7 +2342,7 @@ def limited_access_footnote(instances: list[PostgreSQLInstance]) -> list[str]:
         "",
         f"{UNREADABLE_MARK} Not readable by {user}: the data directory (or service "
         f"config) of {', '.join(limited)}.",
-        "  Port and config are not shown rather than guessed. "
+        "  What they record (port, config) is not shown rather than guessed. "
         "Run with sudo for complete details.",
     ]
 
