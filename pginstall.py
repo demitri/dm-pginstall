@@ -2160,9 +2160,16 @@ def build_postgresql(
 
 
 def build_contrib_extensions(
-    pg_version: str, dry_run: bool = False, verbose: bool = False
+    pg_version: str, dry_run: bool = False, verbose: bool = False,
+    modules: Optional[list[str]] = None,
 ) -> None:
-    """Build contrib extensions from PostgreSQL source."""
+    """Build contrib extensions from PostgreSQL source.
+
+    modules names the contrib modules to build (--contrib); by default,
+    CONTRIB_EXTENSIONS. Every name is checked against the source tree before
+    anything is built, so a typo stops the run instead of leaving it half done.
+    """
+    modules = list(modules) if modules else CONTRIB_EXTENSIONS
     print(f"\n{'=' * 60}")
     print("Building contrib extensions")
     print(f"{'=' * 60}")
@@ -2170,9 +2177,18 @@ def build_contrib_extensions(
     pg_config = versioned_pg_config(pg_version, dry_run)
     src_path = SRC_DIR / f"postgresql-{pg_version}" / "contrib"
 
+    if src_path.exists():
+        missing = [ext for ext in modules if not (src_path / ext / "Makefile").exists()]
+        if missing:
+            available = sorted(d.name for d in src_path.iterdir() if (d / "Makefile").exists())
+            print(f"  Error: not a contrib module in {src_path}: {', '.join(missing)}",
+                  file=sys.stderr)
+            print(f"  Available: {' '.join(available)}", file=sys.stderr)
+            sys.exit(1)
+
     if dry_run:
         print(f"  Would build contrib extensions from: {src_path}")
-        for ext in CONTRIB_EXTENSIONS:
+        for ext in modules:
             print(f"    - {ext}")
         return
 
@@ -2186,12 +2202,8 @@ def build_contrib_extensions(
 
     env = get_extension_build_env()
 
-    for ext in CONTRIB_EXTENSIONS:
+    for ext in modules:
         ext_path = src_path / ext
-        if not ext_path.exists():
-            print(f"  Error: Extension {ext} not found at {ext_path}", file=sys.stderr)
-            sys.exit(1)
-
         print(f"  Building {ext}...")
 
         make_args = get_extension_make_args(pg_config)
@@ -2437,7 +2449,7 @@ _{script_name.replace("-", "_").replace(".", "_")}_completions() {{
     COMPREPLY=()
     cur="${{COMP_WORDS[COMP_CWORD]}}"
     prev="${{COMP_WORDS[COMP_CWORD-1]}}"
-    opts="--config --dry-run --component --skip-extensions --exclude-ast --with-llvm --build-llvm --no-alias --repair --verbose --completions --help"
+    opts="--config --dry-run --component --contrib --skip-extensions --exclude-ast --with-llvm --build-llvm --no-alias --repair --verbose --completions --help"
     components="readline openssl icu llvm postgresql contrib q3c ast pgast"
 
     case "${{prev}}" in
@@ -2479,6 +2491,7 @@ _pginstall() {{
         '--config[Config file for version pinning]:file:_files'
         '--dry-run[Show what would be done without executing]'
         '--component[Build only specific component]:component:(readline openssl icu llvm postgresql contrib q3c ast pgast)'
+        '--contrib[Build only these contrib modules]:*:module:'
         '--skip-extensions[Skip q3c, ast, and pgast extensions]'
         '--exclude-ast[Exclude Starlink AST library and pgast]'
         '--with-llvm[Enable LLVM/JIT support (opt-in on macOS, auto on Linux)]'
@@ -2507,6 +2520,7 @@ Examples:
   %(prog)s --dry-run           # Show what would be done
   %(prog)s --config pginstall.conf  # Use config file for version pinning
   %(prog)s --component icu     # Build only ICU
+  %(prog)s --contrib pg_stat_statements pgstattuple  # Build only these contrib modules
   %(prog)s --skip-extensions   # Skip q3c, ast, and pgast
   %(prog)s --exclude-ast       # Skip Starlink AST library and pgast
   %(prog)s --with-llvm         # Enable LLVM/JIT support (required on macOS)
@@ -2548,6 +2562,14 @@ Shell completions:
         "--component",
         choices=["readline", "openssl", "icu", "llvm", "postgresql", "contrib", "q3c", "ast", "pgast"],
         help="Build only specific component",
+    )
+    parser.add_argument(
+        "--contrib",
+        nargs="+",
+        metavar="MODULE",
+        help="Build and install these contrib modules (names as in the "
+             "source tree's contrib/ directory, space- or comma-separated) "
+             "into the PostgreSQL version being built; implies --component contrib",
     )
     parser.add_argument(
         "--skip-extensions",
@@ -3115,6 +3137,16 @@ def main() -> None:
         print("--component llvm requires --build-llvm", file=sys.stderr)
         sys.exit(1)
 
+    # --contrib a b,c: a contrib build of just those modules.
+    if args.contrib:
+        if args.component not in (None, "contrib"):
+            print(f"--contrib cannot be combined with --component {args.component}",
+                  file=sys.stderr)
+            sys.exit(1)
+        args.component = "contrib"
+        args.contrib = list(dict.fromkeys(
+            name for arg in args.contrib for name in arg.split(",") if name))
+
     # Handle --repair mode
     if args.repair:
         repair_installation(dry_run=args.dry_run, verbose=args.verbose,
@@ -3304,7 +3336,8 @@ def main() -> None:
                 with_llvm=use_llvm, no_alias=na,
                 llvm_config=llvm_config if use_llvm else None)
         elif args.component == "contrib":
-            build_contrib_extensions(versions["postgresql"], args.dry_run, args.verbose)
+            build_contrib_extensions(versions["postgresql"], args.dry_run, args.verbose,
+                                     modules=args.contrib)
         elif args.component == "q3c":
             build_q3c(versions["q3c"], versions["postgresql"], args.dry_run, args.verbose)
         elif args.component == "ast":

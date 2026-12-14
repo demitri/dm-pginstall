@@ -54,6 +54,13 @@ sudo mkdir -p /usr/local/src && sudo chown $(whoami) /usr/local/src
 | pgast | Starlink AST PostgreSQL extension | [demitri/pgast](https://github.com/demitri/pgast) |
 | pgvector | Vector similarity search (separate script) | [pgvector/pgvector](https://github.com/pgvector/pgvector) |
 
+Any other contrib module can be added by name with `--contrib`. It is built
+from the PostgreSQL source tree in `/usr/local/src` into the PostgreSQL version
+being built (the latest, or the one pinned with `--config`), and every name is
+checked against that tree before anything is built. Some modules need a
+server setting too: `pg_stat_statements`, for one, must be listed in
+`shared_preload_libraries`, which takes a restart.
+
 ## Prerequisites
 
 ### Linux (Debian/Ubuntu)
@@ -122,6 +129,7 @@ Options:
   --config FILE       Config file for version pinning (INI format)
   --dry-run           Show what would be done without executing
   --component NAME    Build only specific component
+  --contrib MODULE... Build only these contrib modules (implies --component contrib)
   --skip-extensions   Skip q3c, ast, and pgast
   --exclude-ast       Exclude Starlink AST library and pgast extension
   --with-llvm         Enable LLVM/JIT support
@@ -147,6 +155,9 @@ Options:
 
 # Install only PostgreSQL (assumes ICU already installed)
 ./pginstall.py --component postgresql
+
+# Add contrib modules beyond the default set, by name
+./pginstall.py --contrib btree_gin pg_stat_statements pgstattuple
 
 # Install without astronomy extensions
 ./pginstall.py --exclude-ast

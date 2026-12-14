@@ -1053,13 +1053,18 @@ def test_pkg_config_has_real_package_names():
 
 def test_missing_contrib_extension_is_an_error():
     """A contrib extension absent from the source tree must stop the run, not
-    warn and carry on to report success."""
+    warn and carry on to report success -- and before building any of the
+    others, so a typo in --contrib leaves nothing half done."""
+    def module(name):
+        (contrib / name).mkdir()
+        (contrib / name / "Makefile").write_text("")
+
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp)
         contrib = src / "postgresql-18.6" / "contrib"
         contrib.mkdir(parents=True)
         for ext in p.CONTRIB_EXTENSIONS[1:]:  # all but the first are present
-            (contrib / ext).mkdir()
+            module(ext)
 
         pg_bin = src / "install" / "postgresql-18.6" / "bin"
         pg_bin.mkdir(parents=True)
@@ -1069,20 +1074,32 @@ def test_missing_contrib_extension_is_an_error():
                  p.get_extension_make_args, p.INSTALL_BASE)
         p.SRC_DIR = src
         p.INSTALL_BASE = src / "install"
-        p.run_build_cmd = lambda *a, **k: None
+        built = []
+        p.run_build_cmd = lambda cmd, cwd=None, **k: built.append(cwd.name)
         p.get_extension_build_env = lambda: {}
         p.get_extension_make_args = lambda pg_config: ["make", "PG_CONFIG=x"]
-        try:
-            try:
-                p.build_contrib_extensions("18.6")
-                exited = None
-            except SystemExit as e:
-                exited = e.code
-            check("missing extension exits nonzero", exited, 1)
 
-            (contrib / p.CONTRIB_EXTENSIONS[0]).mkdir()
-            p.build_contrib_extensions("18.6")  # all present: no exit
-            check("complete tree builds", True, True)
+        def run(**kw):
+            built.clear()
+            try:
+                p.build_contrib_extensions("18.6", **kw)
+            except SystemExit as e:
+                return e.code
+            return None
+
+        try:
+            check("missing extension exits nonzero", run(), 1)
+            check("and nothing was built", built, [])
+            check("a misspelt --contrib name exits",
+                  run(modules=[p.CONTRIB_EXTENSIONS[1], "pg_stat_statement"]), 1)
+            check("before building the good name", built, [])
+
+            module(p.CONTRIB_EXTENSIONS[0])
+            check("complete tree builds", run(), None)
+            module("pg_stat_statements")
+            run(modules=["pg_stat_statements"])
+            check("--contrib builds only what it names",
+                  set(built), {"pg_stat_statements"})
         finally:
             (p.SRC_DIR, p.run_build_cmd, p.get_extension_build_env,
              p.get_extension_make_args, p.INSTALL_BASE) = saved
