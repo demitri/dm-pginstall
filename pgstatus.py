@@ -32,6 +32,7 @@ if sys.version_info < (3, 10):
     sys.exit(1)
 
 import argparse
+import getpass
 import json
 import os
 import platform
@@ -233,14 +234,15 @@ def get_platform() -> str:
 
 def get_running_postgres_processes() -> list[dict]:
     """
-    Find running postgres processes and extract their info.
-    Returns list of dicts with keys: pid, data_dir, port
+    Find running postmaster processes and extract their info.
+    Returns list of dicts with keys: pid, data_dir, port, executable
+    (the postgres binary as the process was started, or None when it was
+    started by a bare name).
     """
     processes = []
     try:
-        # Use ps to find postgres processes
         result = subprocess.run(
-            ["ps", "aux"],
+            ["ps", "-eo", "pid=,args="],
             capture_output=True,
             text=True,
             timeout=10,
@@ -249,46 +251,25 @@ def get_running_postgres_processes() -> list[dict]:
             return processes
 
         for line in result.stdout.splitlines():
-            # Look for postgres main processes (not child workers)
-            # Main process has "-D" flag for data directory
-            if "postgres" in line and "-D" in line:
-                parts = line.split()
-                if len(parts) < 2:
-                    continue
+            pid_str, _, cmd_line = line.strip().partition(" ")
+            cmd_line = cmd_line.strip()
+            # The postmaster is the process started with -D; its children
+            # retitle themselves ("postgres: checkpointer") and carry no -D.
+            program = cmd_line.split(" ", 1)[0]
+            if Path(program).name != "postgres" or "-D" not in cmd_line:
+                continue
 
-                pid = int(parts[1])
-                data_dir = None
-                port = None
+            match = re.search(r"-D\s+(\S+)", cmd_line)
+            data_dir = match.group(1) if match else None
+            match = re.search(r"-p\s+(\d+)", cmd_line)
+            port = int(match.group(1)) if match else None
 
-                # Parse the command line for -D and -p flags
-                cmd_start = line.find("postgres")
-                if cmd_start == -1:
-                    continue
-                cmd_line = line[cmd_start:]
-
-                # Extract data directory (-D flag)
-                match = re.search(r"-D\s+(\S+)", cmd_line)
-                if match:
-                    data_dir = match.group(1)
-
-                # Extract port (-p flag or from -o "-p ...")
-                match = re.search(r"-p\s+(\d+)", cmd_line)
-                if match:
-                    port = int(match.group(1))
-
-                # Skip worker processes (they have specific process titles)
-                if any(worker in cmd_line for worker in [
-                    "checkpointer", "background writer", "walwriter",
-                    "autovacuum", "stats collector", "logical replication",
-                    "walsender", "walreceiver"
-                ]):
-                    continue
-
-                processes.append({
-                    "pid": pid,
-                    "data_dir": data_dir,
-                    "port": port,
-                })
+            processes.append({
+                "pid": int(pid_str),
+                "data_dir": data_dir,
+                "port": port,
+                "executable": Path(program) if program.startswith("/") else None,
+            })
 
     except (subprocess.TimeoutExpired, subprocess.SubprocessError, ValueError):
         pass
@@ -347,6 +328,8 @@ def discover_systemd_instances() -> list[PostgreSQLInstance]:
             if "PGLOG" in config:
                 instance.log_file = Path(config["PGLOG"])
 
+        except PermissionError:
+            instance.limited_access = True
         except (OSError, IOError):
             pass
 
@@ -361,6 +344,7 @@ def discover_systemd_instances() -> list[PostgreSQLInstance]:
         if instance.data_directory:
             instance.version = read_pg_version(instance.data_directory)
             instance.config_file = instance.data_directory / "postgresql.conf"
+            set_port(instance)
 
         # Find pg_ctl
         instance.pg_ctl_path = find_pg_ctl()
@@ -466,7 +450,7 @@ def discover_homebrew_instances() -> list[PostgreSQLInstance]:
                 if instance.data_directory:
                     instance.version = read_pg_version(instance.data_directory)
                     instance.config_file = instance.data_directory / "postgresql.conf"
-                    instance.port = read_port_from_config(instance.config_file)
+                    set_port(instance)
 
                 instance.pg_ctl_path = find_pg_ctl()
 
@@ -522,13 +506,14 @@ def discover_launchd_instances() -> list[PostgreSQLInstance]:
                 if match:
                     instance.data_directory = Path(match.group(1))
 
+                # Check if running via launchctl
+                instance.status = get_launchd_status(stem)
+
                 if instance.data_directory:
                     instance.version = read_pg_version(instance.data_directory)
                     instance.config_file = instance.data_directory / "postgresql.conf"
-                    instance.port = read_port_from_config(instance.config_file)
+                    set_port(instance)
 
-                # Check if running via launchctl
-                instance.status = get_launchd_status(stem)
                 instance.pg_ctl_path = find_pg_ctl()
 
                 instances.append(instance)
@@ -635,11 +620,13 @@ def discover_process_instances(known_instances: list[PostgreSQLInstance]) -> lis
         else:
             instance.version = read_pg_version(data_path)
             instance.config_file = data_path / "postgresql.conf"
+            set_port(instance)
 
-            if instance.port is None:
-                instance.port = read_port_from_config(instance.config_file)
-
-        instance.pg_ctl_path = find_pg_ctl()
+        # The process names its own binary; any other pg_ctl is a guess that
+        # misreports the version and the installation the instance runs from.
+        executable = proc.get("executable")
+        sibling = executable.parent / "pg_ctl" if executable else None
+        instance.pg_ctl_path = sibling if sibling and sibling.exists() else find_pg_ctl()
 
         instances.append(instance)
         known_data_dirs.add(data_dir)
@@ -989,22 +976,61 @@ def get_latest_postgresql_version() -> Optional[str]:
 
 
 def read_port_from_config(config_file: Path) -> Optional[int]:
-    """Read port from postgresql.conf."""
+    """The port set in postgresql.conf, or in postgresql.auto.conf beside it
+    (ALTER SYSTEM, which wins).
+
+    None when neither file sets one: the server then uses its compiled-in
+    default or PGPORT from its environment, which cannot be read from here.
+    Raises PermissionError when a file exists but cannot be read; the caller
+    marks the instance limited_access rather than reporting a port.
+    """
     if not config_file:
         return None
 
-    try:
-        if not config_file.exists():
-            return None
-        content = config_file.read_text()
+    port = None
+    for path in (config_file, config_file.with_name("postgresql.auto.conf")):
+        if not path.exists():
+            continue
+        content = path.read_text()
         # Look for: port = 5432 (with optional quotes and comments)
-        match = re.search(r"^\s*port\s*=\s*['\"]?(\d+)['\"]?", content, re.MULTILINE)
-        if match:
-            return int(match.group(1))
-    except (OSError, IOError, ValueError, PermissionError):
-        pass
+        for match in re.finditer(r"^\s*port\s*=\s*['\"]?(\d+)['\"]?", content, re.MULTILINE):
+            port = int(match.group(1))  # the last setting in a file wins
+    return port
 
-    return 5432  # Default PostgreSQL port
+
+def set_port(instance: "PostgreSQLInstance") -> None:
+    """Set instance.port from what the data directory records, never a default.
+
+    A running server's port comes from postmaster.pid; a stopped one's from
+    its configuration. When the data directory cannot be read, the port is
+    left unset and the instance marked limited_access, which the output
+    reports as a footnote.
+    """
+    if instance.port is not None or not instance.data_directory:
+        return
+    try:
+        if instance.status == InstanceStatus.RUNNING:
+            instance.port = read_postmaster_port(instance.data_directory)
+        if instance.port is None:
+            instance.port = read_port_from_config(
+                instance.config_file or instance.data_directory / "postgresql.conf")
+    except PermissionError:
+        instance.limited_access = True
+
+
+def read_postmaster_port(data_dir: Path) -> Optional[int]:
+    """The port a running server is listening on, from line 4 of postmaster.pid.
+
+    None when there is no postmaster.pid or it has no port line. Raises
+    PermissionError when it cannot be read.
+    """
+    pid_file = data_dir / "postmaster.pid"
+    if not pid_file.exists():
+        return None
+    lines = pid_file.read_text().splitlines()
+    if len(lines) > 3 and lines[3].strip().isdigit():
+        return int(lines[3].strip())
+    return None
 
 
 # =============================================================================
@@ -1263,7 +1289,12 @@ def discover_dormant_instances(
 
         # Read port from postgresql.conf
         config_file = data_dir / "postgresql.conf"
-        port = read_port_from_config(config_file) if config_file.exists() else None
+        limited_access = False
+        try:
+            port = read_port_from_config(config_file)
+        except PermissionError:
+            port = None
+            limited_access = True
 
         # Log breadcrumb enrichment
         log_file = None
@@ -1328,6 +1359,7 @@ def discover_dormant_instances(
             log_file=log_file,
             pg_ctl_path=pg_ctl_path,
             stale_postmaster_pid=stale_postmaster,
+            limited_access=limited_access,
             notes=notes,
         )
 
@@ -1488,6 +1520,7 @@ def discover_disabled_systemd_instances(
             port = None
             log_file = None
             version = None
+            limited_access = False
 
             if env_file.exists():
                 try:
@@ -1506,7 +1539,9 @@ def discover_disabled_systemd_instances(
                             pass
                     if "PGLOG" in config:
                         log_file = Path(config["PGLOG"])
-                except (OSError, PermissionError):
+                except PermissionError:
+                    limited_access = True
+                except OSError:
                     pass
 
             if data_dir:
@@ -1524,8 +1559,10 @@ def discover_disabled_systemd_instances(
                 log_file=log_file,
                 config_file=data_dir / "postgresql.conf" if data_dir else None,
                 pg_ctl_path=find_pg_ctl(),
+                limited_access=limited_access,
                 notes=notes,
             )
+            set_port(instance)
 
             instances.append(instance)
 
@@ -1650,7 +1687,12 @@ def query_instance_databases(instance: PostgreSQLInstance) -> None:
     On success, sets instance.databases.  On failure, sets
     instance.databases_error with a short explanation.
     """
-    if instance.status != InstanceStatus.RUNNING or instance.port is None:
+    if instance.status != InstanceStatus.RUNNING:
+        return
+    if instance.port is None:
+        instance.databases_error = (
+            "port not readable without sudo — try: sudo pgstatus.py databases"
+            if instance.limited_access else "port unknown, databases not queried")
         return
 
     pg_bin = instance.pg_ctl_path.parent if instance.pg_ctl_path else None
@@ -2216,6 +2258,34 @@ def _has_broken_deps(inst: 'PostgreSQLInstance') -> bool:
     return False
 
 
+UNREADABLE_MARK = "?"
+
+
+def port_display(inst: PostgreSQLInstance) -> str:
+    """The port, '?' when it could not be read, '-' when none is set."""
+    if inst.port:
+        return str(inst.port)
+    return UNREADABLE_MARK if inst.limited_access else "-"
+
+
+def limited_access_footnote(instances: list[PostgreSQLInstance]) -> list[str]:
+    """Footnote naming the instances whose details this user could not read."""
+    limited = [i.name for i in instances if i.limited_access]
+    if not limited:
+        return []
+    try:
+        user = getpass.getuser()
+    except Exception:  # no login name for this uid
+        user = f"uid {os.getuid()}"
+    return [
+        "",
+        f"{UNREADABLE_MARK} Not readable by {user}: the data directory (or service "
+        f"config) of {', '.join(limited)}.",
+        "  Port and config are not shown rather than guessed. "
+        "Run with sudo for complete details.",
+    ]
+
+
 def format_list_table(instances: list[PostgreSQLInstance]) -> str:
     """Format instances as a table."""
     if not instances:
@@ -2252,7 +2322,7 @@ def format_list_table(instances: list[PostgreSQLInstance]) -> str:
         row = [
             name_display,
             inst.status.value,
-            str(inst.port) if inst.port else "-",
+            port_display(inst),
             version_str,
             service_type_label(inst.service_type),
             str(inst.data_directory) if inst.data_directory else "-",
@@ -2262,6 +2332,8 @@ def format_list_table(instances: list[PostgreSQLInstance]) -> str:
                 db_names = [db.name for db in inst.databases
                             if db.name not in ("template0", "template1")]
                 row.append(", ".join(db_names) if db_names else "(templates only)")
+            elif inst.databases_error and inst.port is None:
+                row.append(UNREADABLE_MARK if inst.limited_access else "-")
             elif inst.databases_error:
                 row.append("(auth failed)")
             else:
@@ -2307,10 +2379,7 @@ def format_list_table(instances: list[PostgreSQLInstance]) -> str:
             for note in inst.notes:
                 lines.append(f"  {inst.name}: {note}")
 
-    # Hint to use sudo when some data directories were not accessible
-    if any(i.limited_access for i in instances):
-        lines.append("")
-        lines.append("Run with sudo for complete details (ports, config).")
+    lines.extend(limited_access_footnote(instances))
 
     return "\n".join(lines)
 
@@ -2413,7 +2482,7 @@ def format_list_expanded(instances: list[PostgreSQLInstance]) -> str:
             lines.append(f"    Stale PID:   yes (postmaster.pid exists but process not running)")
 
         # Configuration
-        lines.append(f"    Port:        {inst.port or '-'}")
+        lines.append(f"    Port:        {port_display(inst)}")
         version_display = inst.server_version or inst.version or "-"
         lines.append(f"    Version:     {version_display}")
         if inst.latest_version and inst.server_version:
@@ -2475,6 +2544,7 @@ def format_list_expanded(instances: list[PostgreSQLInstance]) -> str:
             for note in notes:
                 lines.append(f"      - {note}")
 
+    lines.extend(limited_access_footnote(instances))
     return "\n".join(lines)
 
 
@@ -2496,7 +2566,7 @@ def format_info(instance: PostgreSQLInstance) -> str:
 
     # Configuration section
     lines.append("Configuration:")
-    lines.append(f"  Port:        {instance.port or '-'}")
+    lines.append(f"  Port:        {port_display(instance)}")
     version_display = instance.server_version or instance.version or "-"
     lines.append(f"  Version:     {version_display}")
     if instance.latest_version and instance.server_version:
@@ -2587,6 +2657,7 @@ def format_info(instance: PostgreSQLInstance) -> str:
         for note in notes:
             lines.append(f"  - {note}")
 
+    lines.extend(limited_access_footnote([instance]))
     return "\n".join(lines)
 
 

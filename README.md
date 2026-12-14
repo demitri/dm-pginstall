@@ -337,6 +337,14 @@ main      running  5432   17.2     /usr/local/postgresql/data/main
 dev       stopped  5433   17.2     /usr/local/postgresql/data/dev
 ```
 
+A running instance's port is read from its `postmaster.pid`, a stopped one's
+from `postgresql.conf` and `postgresql.auto.conf`; a stopped instance whose
+config sets no port shows `-`. Nothing is assumed: when the data directory is
+not readable by the user running pgstatus (typically `postgres`-owned, mode
+0700), the port shows `?` and a footnote names those instances. Run with sudo
+for the full picture. The version and installation an instance runs from come
+from the binary its running process was started as.
+
 ### pgjitguard.py (Linux only)
 
 Protects a JIT-enabled build against system LLVM upgrades.

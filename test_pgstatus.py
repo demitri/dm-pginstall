@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """
-Tests for pgstatus.py's JIT/LLVM reporting.
+Tests for pgstatus.py: JIT/LLVM reporting, instance discovery and output.
 
 Runs anywhere -- no PostgreSQL, no LLVM, no ldd. The reporting exists to catch
-a dependency that fails silently, so it is worth checking that it reads the
-loader's answer correctly rather than a plausible-looking guess.
+what fails silently, so it is worth checking that it reports what it read
+rather than a plausible-looking guess.
 
 Usage:
     ./test_pgstatus.py
@@ -483,8 +483,67 @@ def test_icu_status_reads_one_listing():
     check("the binary is inspected once", len(calls), 1)
 
 
+def test_a_port_that_cannot_be_read_is_footnoted_not_guessed():
+    # The data directory is postgres's and mode 0700: reading it is refused.
+    def refused(data_dir):
+        raise PermissionError(13, "Permission denied")
+
+    inst = g.PostgreSQLInstance(name="starchivedb", status=g.InstanceStatus.RUNNING,
+                                data_directory=Path("/data/starchivedb"))
+    saved = g.read_postmaster_port
+    g.read_postmaster_port = refused
+    try:
+        g.set_port(inst)
+    finally:
+        g.read_postmaster_port = saved
+
+    check("no port is reported", inst.port, None)
+    check("the instance is marked unreadable", inst.limited_access, True)
+    check("the port cell says it is unknown", g.port_display(inst), "?")
+    footnote = "\n".join(g.limited_access_footnote([inst]))
+    check("the footnote names the instance and the remedy",
+          ("starchivedb" in footnote, "sudo" in footnote), (True, True))
+
+    g.query_instance_databases(inst)
+    check("databases are not queried on a guessed port",
+          (inst.databases, "sudo" in inst.databases_error), (None, True))
+
+
+def test_config_port_is_what_the_files_set_and_nothing_else():
+    with tempfile.TemporaryDirectory() as tmp:
+        conf = Path(tmp) / "postgresql.conf"
+        conf.write_text("#port = 5432\nmax_connections = 100\n")
+        check("no port line is no port", g.read_port_from_config(conf), None)
+        conf.write_text("port = 5433\n")
+        (Path(tmp) / "postgresql.auto.conf").write_text("port = '5434'\n")
+        check("ALTER SYSTEM wins", g.read_port_from_config(conf), 5434)
+
+
+def test_a_running_instance_reports_the_binary_it_runs_from():
+    with tempfile.TemporaryDirectory() as tmp:
+        bin19 = Path(tmp) / "postgresql-19.0" / "bin"
+        bin19.mkdir(parents=True)
+        (bin19 / "pg_ctl").write_text("")
+        data = Path(tmp) / "db19"
+        data.mkdir()
+        (data / "postmaster.pid").write_text(f"4242\n{data}\n1765700000\n42421\n/tmp\n")
+
+        saved = (g.get_running_postgres_processes, g.find_pg_ctl)
+        g.get_running_postgres_processes = lambda: [
+            {"pid": 4242, "data_dir": str(data), "port": None,
+             "executable": bin19 / "postgres"}]
+        g.find_pg_ctl = lambda: Path("/usr/local/postgresql-17.5/bin/pg_ctl")
+        try:
+            [inst] = g.discover_process_instances([])
+        finally:
+            g.get_running_postgres_processes, g.find_pg_ctl = saved
+
+    check("pg_ctl is the running binary's", inst.pg_ctl_path, bin19 / "pg_ctl")
+    check("port comes from postmaster.pid", inst.port, 42421)
+
+
 def main():
-    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    tests =[v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for test in tests:
         test()
     print(f"ran {len(tests)} tests, {checks} checks")
