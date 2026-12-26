@@ -282,7 +282,7 @@ def embed_env(needed="libLLVM.so.23.1", rpath="/usr/lib/llvm/lib", sonames=None,
     ones do, including writing through an existing symlink when not told to
     remove it, and refusing to rename a file onto itself.
     """
-    env = SimpleNamespace(calls=[], rpath=rpath)
+    env = SimpleNamespace(calls=[], rpath=rpath, patched=None)
 
     def query(_patchelf, flag, path):
         if flag == "--print-needed":
@@ -293,13 +293,18 @@ def embed_env(needed="libLLVM.so.23.1", rpath="/usr/lib/llvm/lib", sonames=None,
 
     def run(cmd, **kw):
         env.calls.append(cmd)
+        assert cmd[0] == "sudo", cmd        # pkglibdir belongs to root
         if "--set-rpath" in cmd:
-            env.rpath = cmd[cmd.index("--set-rpath") + 1]
+            # In place, so never on the module a server may have mapped.
+            assert Path(cmd[-1]).name != "llvmjit.so", cmd
+            env.patched = cmd[cmd.index("--set-rpath") + 1]
             return True
         source, dest = map(Path, cmd[-2:])
         if cmd[:3] == ["sudo", "mv", "-fT"]:
             assert dest.is_symlink() or not dest.exists() or not dest.samefile(source)
             source.replace(dest)
+            if dest.name == "llvmjit.so":
+                env.rpath = env.patched
             return True
         assert cmd[:2] == ["sudo", "cp"], cmd
         if "-l" not in cmd and not copy_works:
@@ -490,17 +495,23 @@ def test_pinned_versions_need_no_network():
         except AssertionError as exc:
             check("no upstream query for pinned versions", str(exc), "(none)")
 
-        try:
-            p.load_versions(Path(tmp) / "mistyped.conf")
-            outcome = "went on without the pins"
-        except SystemExit as exc:
-            outcome = exc.code
-        except AssertionError:
-            outcome = "queried upstream"
-        finally:
-            for name, fn in saved.items():
-                setattr(p, name, fn)
-        check("a missing config file ends the run", outcome, 1)
+        # Going on without a pin that was meant builds the latest release.
+        for label, text in (("missing file", None),
+                            ("mistyped section", "[version]\npostgresql = 18.6\n"),
+                            ("mistyped component", "[versions]\npostgres = 18.6\n")):
+            config.unlink(missing_ok=True)
+            if text:
+                config.write_text(text)
+            try:
+                p.load_versions(config, exclude_ast=True)
+                outcome = "went on without the pins"
+            except SystemExit as exc:
+                outcome = exc.code
+            except AssertionError:
+                outcome = "queried upstream"
+            check(f"{label} ends the run", outcome, 1)
+        for name, fn in saved.items():
+            setattr(p, name, fn)
 
 
 def test_non_executable_binaries_are_not_a_complete_install():
@@ -829,6 +840,8 @@ def test_an_ineffective_embed_is_not_mistaken_for_a_finished_one():
                 ("both halves done", {"rpath": "$ORIGIN"}, True),
                 ("rpath never rewritten",
                  {"rpath": "/usr/local/icu/lib:/usr/local/postgresql-18.6/lib"}, False),
+                ("an outside directory searched first",
+                 {"rpath": "/usr/local/llvm-18/lib:$ORIGIN"}, False),
                 ("no patchelf to verify with",
                  {"rpath": "$ORIGIN", "patchelf": None}, False),
                 ("a runtime llvmjit.so does not ask for",

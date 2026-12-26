@@ -200,10 +200,9 @@ printf '[versions]\npostgresql = 18.6\n' > pg18.conf
 ./pginstall.py --component postgresql --with-llvm --no-alias --config pg18.conf
 ```
 
-If `llvmjit.so`'s rpath still has to be
-set, stop the servers running from that installation first, since the module is
-rewritten in place. If only the library is missing, they can stay up; sessions
-that have already loaded JIT keep the runtime they started with.
+Servers running from it can stay up: files are replaced by renaming, never
+rewritten in place. Sessions that have already loaded JIT keep the runtime they
+started with.
 
 This applies to the distro's LLVM (`apt install llvm-dev clang`) as well as a
 private one — the library is a file, and placing it takes a second, not the hour
@@ -235,9 +234,9 @@ a copy of the same library, so nothing changes until the distro moves on — aft
 which those programs would find the older copy first. Keep the directory out of
 the loader cache, or rely on the rpath that `psql` and friends already carry.
 
-If embedding cannot be completed — no `patchelf`, or no runtime library where
-`llvm-config --libdir` points — the build says so and falls back to the live
-system dependency, and the JIT protection step below offers to guard it instead.
+If embedding cannot be completed because `patchelf` is missing, the build says so
+and keeps the live system dependency, and the JIT protection step below offers to
+guard it instead.
 
 ### Building a private LLVM
 

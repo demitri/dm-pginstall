@@ -1179,14 +1179,22 @@ def load_versions(config_path: Optional[Path], exclude_ast: bool = False,
         except OSError as e:
             print(f"Error: cannot read config file: {e}", file=sys.stderr)
             sys.exit(1)
-        if "versions" in config:
-            for key, value in config["versions"].items():
-                if key in detectors:
-                    pinned[key] = value
-                else:
-                    # Never silently drop a pin: an ignored key means the user
-                    # thinks they pinned something they did not.
-                    print(f"  Ignoring '{key} = {value}': not built in this run")
+        if "versions" not in config:
+            print(f"Error: no [versions] section in {config_path}", file=sys.stderr)
+            sys.exit(1)
+        known = {key for keys in COMPONENT_VERSIONS.values() for key in keys}
+        unknown = [key for key in config["versions"] if key not in known]
+        if unknown:
+            print(f"Error: unknown component in {config_path}: {', '.join(unknown)}"
+                  f"\n  Known: {', '.join(sorted(known))}", file=sys.stderr)
+            sys.exit(1)
+        for key, value in config["versions"].items():
+            if key in detectors:
+                pinned[key] = value
+            else:
+                # Never silently drop a pin: an ignored key means the user
+                # thinks they pinned something they did not.
+                print(f"  Ignoring '{key} = {value}': not built in this run")
 
     versions: dict[str, str] = {}
     to_detect = [key for key in detectors if key not in pinned]
@@ -1578,13 +1586,13 @@ def jit_loads_own_runtime(pkglibdir: Path, patchelf: str) -> bool:
 
     Each needed name must be there as a file that lives in pkglibdir -- a
     symlink leading out of it is still a dependency on the outside -- and the
-    $ORIGIN rpath must make the loader look there.
+    rpath must be $ORIGIN alone, or another directory may be searched first.
     """
     llvmjit = pkglibdir / "llvmjit.so"
     sonames = llvm_sonames_needed(llvmjit, patchelf)
-    rpath = patchelf_query(patchelf, "--print-rpath", llvmjit) or ""
+    rpath = patchelf_query(patchelf, "--print-rpath", llvmjit)
     own = pkglibdir.resolve()
-    return (bool(sonames) and "$ORIGIN" in rpath
+    return (bool(sonames) and rpath == "$ORIGIN"
             and all((pkglibdir / name).is_file()
                     and (pkglibdir / name).resolve().parent == own
                     for name in sonames))
@@ -1886,12 +1894,18 @@ def embed_llvm_runtime(pkglibdir: Path, llvm_libdir: Path, verbose: bool) -> boo
         run_build_cmd(["sudo", "mv", "-fT", str(partial), str(dest)],
                       cwd=pkglibdir, verbose=verbose)
     # sudo: pkglibdir and everything in it belong to root after 'make install'.
-    # patchelf rewrites the file in place, under any server that has it loaded,
-    # so an rpath that is already right is left alone.
+    # patchelf rewrites its file in place, which must not happen to a module a
+    # running server has mapped: it works on a copy, renamed onto the original.
     if patchelf_query(patchelf, "--print-rpath", llvmjit) != "$ORIGIN":
-        run_build_cmd(["sudo", patchelf, "--set-rpath", "$ORIGIN", str(llvmjit)],
+        partial = pkglibdir / ".llvmjit.so.partial"
+        run_build_cmd(["sudo", "cp", "-p", "--remove-destination",
+                       str(llvmjit), str(partial)],
+                      cwd=pkglibdir, verbose=verbose)
+        run_build_cmd(["sudo", patchelf, "--set-rpath", "$ORIGIN", str(partial)],
                       cwd=pkglibdir, verbose=verbose,
                       description="    Setting llvmjit.so rpath to $ORIGIN")
+        run_build_cmd(["sudo", "mv", "-fT", str(partial), str(llvmjit)],
+                      cwd=pkglibdir, verbose=verbose)
 
     if not jit_loads_own_runtime(pkglibdir, patchelf):
         print(f"  WARNING: {llvmjit} still does not load its LLVM runtime from "
