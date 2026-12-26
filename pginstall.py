@@ -1170,7 +1170,8 @@ def load_versions(config_path: Optional[Path], exclude_ast: bool = False,
     pinned: dict[str, str] = {}
     if config_path:
         print(f"\nLoading config from: {config_path}")
-        config = configparser.ConfigParser()
+        # pginstall.conf.example has comments after its values.
+        config = configparser.ConfigParser(inline_comment_prefixes=("#",))
         try:
             # Not config.read(), which skips a file it cannot open. Going on
             # without the pins would build the latest releases.

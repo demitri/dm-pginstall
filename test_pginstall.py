@@ -483,14 +483,19 @@ def test_pinned_versions_need_no_network():
 
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "pginstall.conf"
+        # As shipped, uncommented: the value is followed by a comment.
+        example = Path(p.__file__).with_name("pginstall.conf.example").read_text()
+        llvm_line = next(line.removeprefix("# ") for line in example.splitlines()
+                         if line.startswith("# llvm = "))
         config.write_text(
             "[versions]\n"
             "postgresql = 18.6\nopenssl = 3.6.1\nicu = 76.1\n"
-            "q3c = 2.0.1\nllvm = 20.1.8\nreadline = 8.2\n"
+            "q3c = 2.0.1\nreadline = 8.2\n" + llvm_line
         )
         try:
             versions = p.load_versions(config, exclude_ast=True, build_llvm=True)
-            check("llvm pinned without a network call", versions["llvm"], "20.1.8")
+            check("llvm pinned without a network call", versions["llvm"],
+                  llvm_line.split()[2])
             check("postgresql pinned", versions["postgresql"], "18.6")
         except AssertionError as exc:
             check("no upstream query for pinned versions", str(exc), "(none)")
