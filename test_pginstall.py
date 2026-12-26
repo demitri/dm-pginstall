@@ -272,13 +272,15 @@ def _embed_test_setup(tmp, with_llvmjit=True, with_runtime_lib=True):
 
 @contextlib.contextmanager
 def embed_env(needed="libLLVM.so.23.1", rpath="/usr/lib/llvm/lib", sonames=None,
-              patchelf="/usr/bin/patchelf", linkable=True, link_works=True):
+              patchelf="/usr/bin/patchelf", linkable=True, link_works=True,
+              copy_works=True, loader=None):
     """Linux with sudo, cp and patchelf, acting on real files in a temp tree.
 
     The test files are not ELF, so what patchelf would read from them is given
-    here: llvmjit.so's needed name and rpath, and sonames by file name. cp does
-    what GNU cp does, including writing through an existing symlink when not
-    told to remove it.
+    here: llvmjit.so's needed name and rpath, and sonames by file name; loader
+    is what ldd would resolve the needed name to. cp and mv do what the GNU
+    ones do, including writing through an existing symlink when not told to
+    remove it, and refusing to rename a file onto itself.
     """
     env = SimpleNamespace(calls=[], rpath=rpath)
 
@@ -294,8 +296,16 @@ def embed_env(needed="libLLVM.so.23.1", rpath="/usr/lib/llvm/lib", sonames=None,
         if "--set-rpath" in cmd:
             env.rpath = cmd[cmd.index("--set-rpath") + 1]
             return True
-        assert cmd[:2] == ["sudo", "cp"], cmd
         source, dest = map(Path, cmd[-2:])
+        if cmd[:3] == ["sudo", "mv", "-fT"]:
+            assert dest.is_symlink() or not dest.exists() or not dest.samefile(source)
+            source.replace(dest)
+            return True
+        assert cmd[:2] == ["sudo", "cp"], cmd
+        if "-l" not in cmd and not copy_works:
+            dest.unlink(missing_ok=True)
+            dest.write_text("the run")
+            sys.exit(1)                     # run_build_cmd ends the run
         if "-l" in cmd and not link_works:
             return False
         if "--remove-destination" in cmd and os.path.lexists(dest):
@@ -309,6 +319,7 @@ def embed_env(needed="libLLVM.so.23.1", rpath="/usr/lib/llvm/lib", sonames=None,
     fakes = {"get_platform": lambda: "linux",
              "find_system_patchelf": lambda: patchelf,
              "patchelf_query": query, "run_build_cmd": run,
+             "loader_resolves": lambda module, soname: loader,
              "same_filesystem": lambda a, b: linkable,
              "get_pg_config_setting": lambda pg_config, flag: None}
     saved = {name: getattr(p, name) for name in fakes}
@@ -354,7 +365,8 @@ def test_embed_places_the_library_itself_whatever_the_llvm_layout():
     Copying those links leaves llvmjit.so on the system's LLVM while the
     installation looks self-contained."""
     layouts = [
-        # (distribution, soname needed, real file, symlinks in libdir)
+        # (distribution, soname needed, real file, symlinks in libdir); with no
+        # symlinks, only the loader knows the library
         ("Ubuntu 24.04, LLVM 18", "libLLVM.so.18.1", "llvm/lib/libLLVM.so.1",
          {"libLLVM.so.18.1": "libLLVM.so.1", "libLLVM.so": "libLLVM.so.18.1"}),
         ("AlmaLinux 9, LLVM 22", "libLLVM.so.22.1", "libLLVM.so.22.1",
@@ -362,6 +374,8 @@ def test_embed_places_the_library_itself_whatever_the_llvm_layout():
           "libLLVM-22.so": "../../libLLVM.so.22.1"}),
         ("Ubuntu 26.04, LLVM 18", "libLLVM-18.so.18.1", "x86_64-linux-gnu/libLLVM-18.so.1",
          {"libLLVM-18.so.1": "../../x86_64-linux-gnu/libLLVM-18.so.1"}),
+        ("another LLVM is found today", "libLLVM.so.18.1",
+         "x86_64-linux-gnu/libLLVM-18.so.1", {}),
     ]
     for distro, soname, real, links in layouts:
         for how, options in (("linked", {}),
@@ -381,6 +395,7 @@ def test_embed_places_the_library_itself_whatever_the_llvm_layout():
                 (pkglibdir / "llvmjit.so").write_text("")
 
                 with embed_env(needed=soname, sonames={Path(real).name: soname},
+                               loader=None if links else system / real,
                                **options) as env:
                     check(f"{label}: reports success",
                           p.embed_llvm_runtime(pkglibdir, libdir, verbose=False), True)
@@ -414,6 +429,19 @@ def test_embed_repairs_an_installation_holding_links_to_the_system():
             check("system library untouched", system_lib.read_text(), "system")
             check("llvmjit.so not rewritten",
                   [c for c in env.calls if "--set-rpath" in c], [])
+
+        with embed_env(rpath="$ORIGIN", linkable=False, copy_works=False):
+            with contextlib.suppress(SystemExit):
+                p.embed_llvm_runtime(pkglibdir, llvm_libdir, verbose=False)
+        check("a copy that dies leaves no partial library under the name",
+              placed.read_text(), "the runtime")
+
+        placed.unlink()
+        os.link(llvm_libdir / placed.name, placed)
+        with embed_env(rpath="$ORIGIN") as env:
+            check("nothing to do is a success", p.embed_llvm_runtime(
+                pkglibdir, llvm_libdir, verbose=False), True)
+        check("and runs nothing", env.calls, [])
 
 
 def test_incomplete_private_build_is_not_selected():
@@ -1090,7 +1118,9 @@ def test_extensions_install_into_the_version_built_not_the_symlink():
         base = Path(tmp)
         for ver in ("18.4", "18.6"):
             (base / f"postgresql-{ver}" / "bin").mkdir(parents=True)
-            (base / f"postgresql-{ver}" / "bin" / "pg_config").write_text("")
+            pg_config = base / f"postgresql-{ver}" / "bin" / "pg_config"
+            pg_config.write_text("#!/bin/sh\n")
+            pg_config.chmod(0o755)          # macOS runs it to check the SDK path
         (base / "postgresql").symlink_to(base / "postgresql-18.4")
         (base / "src" / "q3c-2.0.5").mkdir(parents=True)
 

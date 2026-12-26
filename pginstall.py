@@ -1551,6 +1551,21 @@ def find_llvm_runtime_file(soname: str, libdir: Path, patchelf: str) -> Optional
     return None
 
 
+def loader_resolves(module: Path, soname: str) -> Optional[Path]:
+    """The real file the loader gives module for soname today, or None."""
+    try:
+        result = subprocess.run(["ldd", str(module)],
+                                capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in result.stdout.splitlines():
+        # '\tlibLLVM.so.18.1 => /path/libLLVM.so.18.1 (0x...)' or '=> not found'
+        name, _, target = line.strip().partition(" => ")
+        if name == soname and target.startswith("/"):
+            return Path(target.split(" (")[0]).resolve()
+    return None
+
+
 def jit_loads_own_runtime(pkglibdir: Path, patchelf: str) -> bool:
     """Does llvmjit.so load every libLLVM it needs from pkglibdir itself?
 
@@ -1813,15 +1828,18 @@ def embed_llvm_runtime(pkglibdir: Path, llvm_libdir: Path, verbose: bool) -> boo
         print(f"  WARNING: could not read which LLVM runtime {llvmjit} needs; "
               f"cannot embed it.", file=sys.stderr)
         return False
-    sources = {name: find_llvm_runtime_file(name, llvm_libdir, patchelf)
+    # The LLVM found today need not be the one this module was built against;
+    # the loader may still have that one.
+    sources = {name: (find_llvm_runtime_file(name, llvm_libdir, patchelf)
+                      or loader_resolves(llvmjit, name))
                for name in sonames}
     absent = [name for name, source in sources.items() if source is None]
     if absent:
         # Another LLVM's library would be ignored by the loader, which asks
         # for these names only.
-        print(f"  WARNING: {llvmjit} needs {', '.join(absent)}, which "
-              f"{llvm_libdir} does not provide; cannot embed it. If JIT is "
-              f"broken, PostgreSQL must be rebuilt against the installed LLVM.",
+        print(f"  WARNING: {llvmjit} needs {', '.join(absent)}, which is "
+              f"neither in {llvm_libdir} nor known to the loader. JIT is "
+              f"broken: rebuild PostgreSQL against the installed LLVM.",
               file=sys.stderr)
         return False
 
@@ -1834,25 +1852,32 @@ def embed_llvm_runtime(pkglibdir: Path, llvm_libdir: Path, verbose: bool) -> boo
     # but dpkg and rpm do not do that.) Cross-filesystem, inodes cannot be
     # shared at all, so there a copy is the only option.
     #
-    # --remove-destination: an existing name is unlinked, never written
-    # through. It may be a symlink to the system's library, or a runtime a
-    # running server has mapped.
+    # The library is written beside its final name and renamed onto it, so
+    # that name never holds a partial file: not after an interrupted copy,
+    # which a later run would take for a finished one, and not for a running
+    # server. The rename also replaces a symlink, rather than writing through
+    # it to the system's library.
     print(f"  Embedding LLVM runtime into {pkglibdir} (self-contained install)...")
     linked = 0
     for name, source in sources.items():
         dest = pkglibdir / name
+        if dest.is_file() and not dest.is_symlink() and dest.samefile(source):
+            continue             # already in place; mv refuses the same file
+        partial = pkglibdir / f".{name}.partial"
         placed = False
         if same_filesystem(source, pkglibdir):
             placed = run_build_cmd(
-                ["sudo", "cp", "-l", "--remove-destination", str(source), str(dest)],
+                ["sudo", "cp", "-l", "--remove-destination", str(source), str(partial)],
                 cwd=pkglibdir, verbose=verbose,
                 description=f"    Linking {name}", allow_failure=True)
             linked += 1 if placed else 0
         if not placed:
             run_build_cmd(
-                ["sudo", "cp", "--remove-destination", str(source), str(dest)],
+                ["sudo", "cp", "--remove-destination", str(source), str(partial)],
                 cwd=pkglibdir, verbose=verbose,
                 description=f"    Copying {name}")
+        run_build_cmd(["sudo", "mv", "-fT", str(partial), str(dest)],
+                      cwd=pkglibdir, verbose=verbose)
     # sudo: pkglibdir and everything in it belong to root after 'make install'.
     # patchelf rewrites the file in place, under any server that has it loaded,
     # so an rpath that is already right is left alone.
@@ -1866,8 +1891,7 @@ def embed_llvm_runtime(pkglibdir: Path, llvm_libdir: Path, verbose: bool) -> boo
               f"{pkglibdir}; JIT depends on {llvm_libdir}.", file=sys.stderr)
         return False
     if not verbose:
-        note = (f" ({linked} hard-linked, no extra disk space)" if linked
-                else " (copied)")
+        note = f" ({linked} hard-linked, no extra disk space)" if linked else ""
         print(f"    Embedded {', '.join(sources)}{note}; rpath is $ORIGIN")
     return True
 
@@ -1969,10 +1993,10 @@ def build_postgresql(
             print(f"\n  A previous embed did not finish: an LLVM runtime is in")
             print(f"  {pkglibdir}, but llvmjit.so does not load it from there.")
         else:
-            print(f"\n  This installation's JIT still depends on the LLVM runtime in")
-            print(f"  {libdir}, which the package manager can remove.")
+            print(f"\n  This installation's JIT still depends on an LLVM runtime outside")
+            print(f"  it, which the package manager can remove.")
         if dry_run:
-            print(f"  Would embed the LLVM runtime from {libdir} into {pkglibdir}")
+            print(f"  Would embed the LLVM runtime llvmjit.so needs into {pkglibdir}")
             return True
         if not prompt_yes_no("  Embed a copy now (no rebuild needed)?", default=True):
             print("  Left depending on the system runtime.")

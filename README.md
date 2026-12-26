@@ -187,12 +187,20 @@ the copy stays on the exact LLVM version the bitcode was compiled against.
 What is placed is the library file itself, under the one name `llvmjit.so` asks
 the loader for. Distributions often fill LLVM's own directory with symlinks to a
 library kept elsewhere (`/usr/lib64`, `/usr/lib/x86_64-linux-gnu`), so those are
-followed. If the available LLVM does not provide that name — the distribution
-has moved to another LLVM since PostgreSQL was built — nothing is embedded and
-the installation is reported as unprotected: PostgreSQL has to be rebuilt.
+followed. If the LLVM found today is not the one PostgreSQL was built against,
+the library the loader still finds for `llvmjit.so` is used. If there is none,
+JIT is already broken; nothing is embedded, and PostgreSQL has to be rebuilt.
 
 An existing installation is made self-contained without a rebuild by running
-`pginstall.py` for its version again. If `llvmjit.so`'s rpath still has to be
+`pginstall.py` for it again, with its version pinned (otherwise the latest
+release is built) and declining any rebuild that is offered:
+
+```bash
+printf '[versions]\npostgresql = 18.6\n' > pg18.conf
+./pginstall.py --component postgresql --with-llvm --no-alias --config pg18.conf
+```
+
+If `llvmjit.so`'s rpath still has to be
 set, stop the servers running from that installation first, since the module is
 rewritten in place. If only the library is missing, they can stay up; sessions
 that have already loaded JIT keep the runtime they started with.
