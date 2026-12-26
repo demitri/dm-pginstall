@@ -12,9 +12,12 @@ Usage:
 
 import contextlib
 import io
+import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).parent.resolve()))
 import pginstall as p
@@ -267,6 +270,57 @@ def _embed_test_setup(tmp, with_llvmjit=True, with_runtime_lib=True):
     return pkglibdir, llvm_libdir
 
 
+@contextlib.contextmanager
+def embed_env(needed="libLLVM.so.23.1", rpath="/usr/lib/llvm/lib", sonames=None,
+              patchelf="/usr/bin/patchelf", linkable=True, link_works=True):
+    """Linux with sudo, cp and patchelf, acting on real files in a temp tree.
+
+    The test files are not ELF, so what patchelf would read from them is given
+    here: llvmjit.so's needed name and rpath, and sonames by file name. cp does
+    what GNU cp does, including writing through an existing symlink when not
+    told to remove it.
+    """
+    env = SimpleNamespace(calls=[], rpath=rpath)
+
+    def query(_patchelf, flag, path):
+        if flag == "--print-needed":
+            return f"{needed}\nlibc.so.6"
+        if flag == "--print-rpath":
+            return env.rpath
+        return (sonames or {}).get(path.resolve().name)
+
+    def run(cmd, **kw):
+        env.calls.append(cmd)
+        if "--set-rpath" in cmd:
+            env.rpath = cmd[cmd.index("--set-rpath") + 1]
+            return True
+        assert cmd[:2] == ["sudo", "cp"], cmd
+        source, dest = map(Path, cmd[-2:])
+        if "-l" in cmd and not link_works:
+            return False
+        if "--remove-destination" in cmd and os.path.lexists(dest):
+            dest.unlink()
+        if "-l" in cmd:
+            os.link(source, dest, follow_symlinks=False)
+        else:
+            shutil.copyfile(source, dest, follow_symlinks="-P" not in cmd)
+        return True
+
+    fakes = {"get_platform": lambda: "linux",
+             "find_system_patchelf": lambda: patchelf,
+             "patchelf_query": query, "run_build_cmd": run,
+             "same_filesystem": lambda a, b: linkable,
+             "get_pg_config_setting": lambda pg_config, flag: None}
+    saved = {name: getattr(p, name) for name in fakes}
+    for name, fake in fakes.items():
+        setattr(p, name, fake)
+    try:
+        yield env
+    finally:
+        for name, original in saved.items():
+            setattr(p, name, original)
+
+
 def test_embed_skips_on_darwin():
     """patchelf's rpath rewriting is ELF-specific; on macOS the build-time
     absolute rpath (install_name) must be left alone, not overwritten."""
@@ -295,121 +349,71 @@ def test_embed_warns_without_acting_when_llvmjit_missing():
             p.get_platform, p.run_build_cmd = saved
 
 
-def test_embed_warns_without_acting_when_no_runtime_lib():
-    with tempfile.TemporaryDirectory() as tmp:
-        pkglibdir, llvm_libdir = _embed_test_setup(tmp, with_runtime_lib=False)
-        saved = (p.get_platform, p.run_build_cmd)
-        p.get_platform = lambda: "linux"
-        p.run_build_cmd = lambda *a, **kw: (_ for _ in ()).throw(
-            AssertionError("run_build_cmd called with no runtime library present"))
-        try:
-            p.embed_llvm_runtime(pkglibdir, llvm_libdir, verbose=False)
-        finally:
-            p.get_platform, p.run_build_cmd = saved
+def test_embed_places_the_library_itself_whatever_the_llvm_layout():
+    """LLVM's own directory may hold only symlinks to a library kept elsewhere.
+    Copying those links leaves llvmjit.so on the system's LLVM while the
+    installation looks self-contained."""
+    layouts = [
+        # (distribution, soname needed, real file, symlinks in libdir)
+        ("Ubuntu 24.04, LLVM 18", "libLLVM.so.18.1", "llvm/lib/libLLVM.so.1",
+         {"libLLVM.so.18.1": "libLLVM.so.1", "libLLVM.so": "libLLVM.so.18.1"}),
+        ("AlmaLinux 9, LLVM 22", "libLLVM.so.22.1", "libLLVM.so.22.1",
+         {"libLLVM.so.22.1": "../../libLLVM.so.22.1",
+          "libLLVM-22.so": "../../libLLVM.so.22.1"}),
+        ("Ubuntu 26.04, LLVM 18", "libLLVM-18.so.18.1", "x86_64-linux-gnu/libLLVM-18.so.1",
+         {"libLLVM-18.so.1": "../../x86_64-linux-gnu/libLLVM-18.so.1"}),
+    ]
+    for distro, soname, real, links in layouts:
+        for how, options in (("linked", {}),
+                             ("link refused", {"link_works": False}),
+                             ("other filesystem", {"linkable": False})):
+            label = f"{distro}, {how}"
+            with tempfile.TemporaryDirectory() as tmp:
+                system = Path(tmp) / "system"
+                libdir = system / "llvm" / "lib"
+                libdir.mkdir(parents=True)
+                (system / real).parent.mkdir(exist_ok=True)
+                (system / real).write_text("the runtime")
+                for name, target in links.items():
+                    (libdir / name).symlink_to(target)
+                pkglibdir = Path(tmp) / "pkglibdir"
+                pkglibdir.mkdir()
+                (pkglibdir / "llvmjit.so").write_text("")
+
+                with embed_env(needed=soname, sonames={Path(real).name: soname},
+                               **options) as env:
+                    check(f"{label}: reports success",
+                          p.embed_llvm_runtime(pkglibdir, libdir, verbose=False), True)
+                check(f"{label}: rpath", env.rpath, "$ORIGIN")
+                check(f"{label}: shares the inode",
+                      (pkglibdir / soname).samefile(system / real), how == "linked")
+                shutil.rmtree(system)       # the distribution drops this LLVM
+                check(f"{label}: survives without the system's LLVM",
+                      (pkglibdir / soname).is_file()
+                      and (pkglibdir / soname).read_text(), "the runtime")
 
 
-def test_embed_warns_without_acting_when_patchelf_missing():
-    with tempfile.TemporaryDirectory() as tmp:
-        pkglibdir, llvm_libdir = _embed_test_setup(tmp)
-        saved = (p.get_platform, p.find_system_patchelf, p.run_build_cmd)
-        p.get_platform = lambda: "linux"
-        p.find_system_patchelf = lambda: None
-        p.run_build_cmd = lambda *a, **kw: (_ for _ in ()).throw(
-            AssertionError("run_build_cmd called with no patchelf available"))
-        try:
-            p.embed_llvm_runtime(pkglibdir, llvm_libdir, verbose=False)
-        finally:
-            p.get_platform, p.find_system_patchelf, p.run_build_cmd = saved
-
-
-def test_embed_hard_links_the_runtime_when_it_can():
-    """The whole point: llvmjit.so ends up carrying its own copy of the LLVM
-    runtime, rpathed to $ORIGIN, so retiring the LLVM it was built against
-    can't silently break JIT. On one filesystem that costs no disk space: a
-    package manager replaces a file by renaming a new one over it, which leaves
-    the link on the original inode."""
-    with tempfile.TemporaryDirectory() as tmp:
-        pkglibdir, llvm_libdir = _embed_test_setup(tmp)   # one filesystem
-        calls = []
-
-        def record(cmd, **kw):
-            calls.append(cmd)
-            return True
-
-        saved = (p.get_platform, p.find_system_patchelf, p.run_build_cmd)
-        p.get_platform = lambda: "linux"
-        p.find_system_patchelf = lambda: "/usr/bin/patchelf"
-        p.run_build_cmd = record
-        try:
-            p.embed_llvm_runtime(pkglibdir, llvm_libdir, verbose=False)
-        finally:
-            p.get_platform, p.find_system_patchelf, p.run_build_cmd = saved
-
-        place_calls = [c for c in calls if c[:2] == ["sudo", "cp"]]
-        patch_calls = [c for c in calls if any("patchelf" in part for part in c)]
-        check("places the runtime library once", len(place_calls), 1)
-        check("hard link rather than a second copy", place_calls[0][2], "-l")
-        check("source is the LLVM lib", place_calls[0][4],
-              str(llvm_libdir / "libLLVM.so.23.1"))
-        check("destination is pkglibdir", place_calls[0][5],
-              str(pkglibdir / "libLLVM.so.23.1"))
-        # sudo: 'make install' leaves pkglibdir owned by root, and patchelf
-        # rewrites llvmjit.so in place.
-        check("patchelf runs with privileges", patch_calls[0][0], "sudo")
-        check("patchelf sets rpath to $ORIGIN", patch_calls[0][2:],
-              ["--set-rpath", "$ORIGIN", str(pkglibdir / "llvmjit.so")])
-
-
-def test_embed_falls_back_to_copying_when_linking_is_impossible():
-    """Inodes cannot be shared across filesystems, and a failed link must not
-    end the install: the copy is slower and bigger, not wrong."""
+def test_embed_repairs_an_installation_holding_links_to_the_system():
+    """The rpath is already right, so llvmjit.so must not be rewritten under a
+    running server, and the system's library must not be written through the
+    link that is being replaced."""
     with tempfile.TemporaryDirectory() as tmp:
         pkglibdir, llvm_libdir = _embed_test_setup(tmp)
-        calls = []
-
-        def record(cmd, **kw):
-            calls.append(cmd)
-            # Whatever the reason, the link did not happen.
-            return "-l" not in cmd
-
-        saved = (p.get_platform, p.find_system_patchelf, p.run_build_cmd,
-                 p.same_filesystem)
-        p.get_platform = lambda: "linux"
-        p.find_system_patchelf = lambda: "/usr/bin/patchelf"
-        p.run_build_cmd = record
-        p.same_filesystem = lambda a, b: True      # tried, and it failed
-        try:
-            embedded = p.embed_llvm_runtime(pkglibdir, llvm_libdir, verbose=False)
-        finally:
-            (p.get_platform, p.find_system_patchelf, p.run_build_cmd,
-             p.same_filesystem) = saved
-
-        place_calls = [c for c in calls if c[:2] == ["sudo", "cp"]]
-        check("falls back to a plain copy", [c[2] for c in place_calls],
-              ["-l", "-P"])
-        check("copy source is the LLVM lib", place_calls[1][3],
-              str(llvm_libdir / "libLLVM.so.23.1"))
-        check("still a self-contained install", embedded, True)
-
-    # Different filesystems: no point attempting a link at all.
-    with tempfile.TemporaryDirectory() as tmp:
-        pkglibdir, llvm_libdir = _embed_test_setup(tmp)
-        calls = []
-        saved = (p.get_platform, p.find_system_patchelf, p.run_build_cmd,
-                 p.same_filesystem)
-        p.get_platform = lambda: "linux"
-        p.find_system_patchelf = lambda: "/usr/bin/patchelf"
-        p.run_build_cmd = lambda cmd, **kw: (calls.append(cmd), True)[1]
-        p.same_filesystem = lambda a, b: False
-        try:
-            p.embed_llvm_runtime(pkglibdir, llvm_libdir, verbose=False)
-        finally:
-            (p.get_platform, p.find_system_patchelf, p.run_build_cmd,
-             p.same_filesystem) = saved
-
-        place_calls = [c for c in calls if c[:2] == ["sudo", "cp"]]
-        check("no link attempted across filesystems",
-              [c[2] for c in place_calls], ["-P"])
+        system_lib = Path(tmp) / "libLLVM.so.old"
+        system_lib.write_text("system")
+        (llvm_libdir / "libLLVM.so.23.1").write_text("the runtime")
+        placed = pkglibdir / "libLLVM.so.23.1"
+        for options in ({}, {"linkable": False}):
+            placed.unlink(missing_ok=True)
+            placed.symlink_to(system_lib)
+            with embed_env(rpath="$ORIGIN", **options) as env:
+                check("repaired", p.embed_llvm_runtime(
+                    pkglibdir, llvm_libdir, verbose=False), True)
+            check("a file replaces the link",
+                  (placed.is_symlink(), placed.read_text()), (False, "the runtime"))
+            check("system library untouched", system_lib.read_text(), "system")
+            check("llvmjit.so not rewritten",
+                  [c for c in env.calls if "--set-rpath" in c], [])
 
 
 def test_incomplete_private_build_is_not_selected():
@@ -737,38 +741,21 @@ def test_llvm_libdir_falls_back_when_llvm_config_fails():
             p.subprocess.run = saved
 
 
-def test_embed_reports_whether_it_actually_embedded():
+def test_embed_that_cannot_work_reports_it_and_changes_nothing():
     """The return value becomes "nothing to protect" in the JIT protection step.
     A warning path that reported success like a real embed would silence the one
     prompt standing between a live system dependency and a broken JIT."""
-    with tempfile.TemporaryDirectory() as tmp:
-        pkglibdir, llvm_libdir = _embed_test_setup(tmp)
-        saved = (p.get_platform, p.find_system_patchelf, p.run_build_cmd)
-        p.get_platform = lambda: "linux"
-        p.run_build_cmd = lambda *a, **kw: True
-        try:
-            p.find_system_patchelf = lambda: None
-            check("no patchelf is not an embed",
-                  p.embed_llvm_runtime(pkglibdir, llvm_libdir, verbose=False), False)
-            p.find_system_patchelf = lambda: "/usr/bin/patchelf"
-            check("a real embed reports success",
-                  p.embed_llvm_runtime(pkglibdir, llvm_libdir, verbose=False), True)
-            p.get_platform = lambda: "darwin"
-            check("darwin is not an embed",
-                  p.embed_llvm_runtime(pkglibdir, llvm_libdir, verbose=False), False)
-        finally:
-            p.get_platform, p.find_system_patchelf, p.run_build_cmd = saved
-
-    with tempfile.TemporaryDirectory() as tmp:
-        pkglibdir, llvm_libdir = _embed_test_setup(tmp, with_runtime_lib=False)
-        saved = (p.get_platform, p.find_system_patchelf)
-        p.get_platform = lambda: "linux"
-        p.find_system_patchelf = lambda: "/usr/bin/patchelf"
-        try:
-            check("nothing to copy is not an embed",
-                  p.embed_llvm_runtime(pkglibdir, llvm_libdir, verbose=False), False)
-        finally:
-            p.get_platform, p.find_system_patchelf = saved
+    for label, setup, options in (
+            ("no patchelf", {}, {"patchelf": None}),
+            ("no runtime library", {"with_runtime_lib": False}, {}),
+            # The system LLVM moved on after this PostgreSQL was built.
+            ("only another LLVM version", {}, {"needed": "libLLVM.so.21.1"})):
+        with tempfile.TemporaryDirectory() as tmp:
+            pkglibdir, llvm_libdir = _embed_test_setup(tmp, **setup)
+            with embed_env(**options) as env:
+                check(f"{label}: not an embed", p.embed_llvm_runtime(
+                    pkglibdir, llvm_libdir, verbose=False), False)
+            check(f"{label}: nothing run", env.calls, [])
 
 
 def test_untouched_install_is_judged_by_what_is_on_disk():
@@ -791,44 +778,34 @@ def test_untouched_install_is_judged_by_what_is_on_disk():
             p.get_pg_config_setting, p.get_platform = saved
 
 
-def test_an_interrupted_embed_is_not_mistaken_for_a_finished_one():
-    """The real failure this came from: the runtime was linked into pkglibdir,
-    then the rpath rewrite died on a missing sudo. The library sitting there
-    unused looks finished, so a later run would skip the half that matters."""
+def test_an_ineffective_embed_is_not_mistaken_for_a_finished_one():
+    """A library sitting in pkglibdir looks finished, so a later run would skip
+    the work, while llvmjit.so goes on loading the system's LLVM."""
     with tempfile.TemporaryDirectory() as tmp:
         install = Path(tmp) / "postgresql-18.6"
         (install / "lib").mkdir(parents=True)
-        (install / "bin").mkdir()
-        (install / "lib" / "libLLVM.so.18.1").write_text("")
         (install / "lib" / "llvmjit.so").write_text("")
+        runtime = install / "lib" / "libLLVM.so.18.1"
+        runtime.write_text("")
 
-        rpath = {"value": "/usr/local/icu/lib:/usr/local/postgresql-18.6/lib"}
+        for label, options, want in (
+                ("both halves done", {"rpath": "$ORIGIN"}, True),
+                ("rpath never rewritten",
+                 {"rpath": "/usr/local/icu/lib:/usr/local/postgresql-18.6/lib"}, False),
+                ("no patchelf to verify with",
+                 {"rpath": "$ORIGIN", "patchelf": None}, False),
+                ("a runtime llvmjit.so does not ask for",
+                 {"rpath": "$ORIGIN", "needed": "libLLVM.so.17.0"}, False)):
+            with embed_env(**{"needed": "libLLVM.so.18.1", **options}):
+                check(label, p.llvm_runtime_is_embedded(install), want)
 
-        class Result:
-            returncode = 0
-
-            @property
-            def stdout(self):
-                return rpath["value"]
-
-        saved = (p.get_pg_config_setting, p.get_platform,
-                 p.find_system_patchelf, p.subprocess.run)
-        p.get_pg_config_setting = lambda pg_config, flag: None
-        p.get_platform = lambda: "linux"
-        p.find_system_patchelf = lambda: "/usr/bin/patchelf"
-        p.subprocess.run = lambda *a, **kw: Result()
-        try:
-            check("runtime present but rpath never rewritten",
+        system_lib = Path(tmp) / "libLLVM.so.18.1"
+        system_lib.write_text("")
+        runtime.unlink()
+        runtime.symlink_to(system_lib)
+        with embed_env(needed="libLLVM.so.18.1", rpath="$ORIGIN"):
+            check("a link to the system's library",
                   p.llvm_runtime_is_embedded(install), False)
-            rpath["value"] = "$ORIGIN"
-            check("both halves done", p.llvm_runtime_is_embedded(install), True)
-
-            p.find_system_patchelf = lambda: None
-            check("unverifiable counts as unfinished",
-                  p.llvm_runtime_is_embedded(install), False)
-        finally:
-            (p.get_pg_config_setting, p.get_platform,
-             p.find_system_patchelf, p.subprocess.run) = saved
 
 
 def test_an_up_to_date_install_can_still_be_embedded():

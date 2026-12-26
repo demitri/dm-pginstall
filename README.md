@@ -184,6 +184,19 @@ loader path. The dependency leaves the package manager's world entirely: apt can
 upgrade, downgrade or remove its LLVM without touching this installation, and
 the copy stays on the exact LLVM version the bitcode was compiled against.
 
+What is placed is the library file itself, under the one name `llvmjit.so` asks
+the loader for. Distributions often fill LLVM's own directory with symlinks to a
+library kept elsewhere (`/usr/lib64`, `/usr/lib/x86_64-linux-gnu`), so those are
+followed. If the available LLVM does not provide that name — the distribution
+has moved to another LLVM since PostgreSQL was built — nothing is embedded and
+the installation is reported as unprotected: PostgreSQL has to be rebuilt.
+
+An existing installation is made self-contained without a rebuild by running
+`pginstall.py` for its version again. If `llvmjit.so`'s rpath still has to be
+set, stop the servers running from that installation first, since the module is
+rewritten in place. If only the library is missing, they can stay up; sessions
+that have already loaded JIT keep the runtime they started with.
+
 This applies to the distro's LLVM (`apt install llvm-dev clang`) as well as a
 private one — the library is a file, and placing it takes a second, not the hour
 a source build takes.
