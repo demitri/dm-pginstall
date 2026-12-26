@@ -489,9 +489,18 @@ def test_pinned_versions_need_no_network():
             check("postgresql pinned", versions["postgresql"], "18.6")
         except AssertionError as exc:
             check("no upstream query for pinned versions", str(exc), "(none)")
+
+        try:
+            p.load_versions(Path(tmp) / "mistyped.conf")
+            outcome = "went on without the pins"
+        except SystemExit as exc:
+            outcome = exc.code
+        except AssertionError:
+            outcome = "queried upstream"
         finally:
             for name, fn in saved.items():
                 setattr(p, name, fn)
+        check("a missing config file ends the run", outcome, 1)
 
 
 def test_non_executable_binaries_are_not_a_complete_install():

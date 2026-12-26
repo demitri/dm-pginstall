@@ -1168,10 +1168,17 @@ def load_versions(config_path: Optional[Path], exclude_ast: bool = False,
         detectors = {k: v for k, v in detectors.items() if k in wanted}
 
     pinned: dict[str, str] = {}
-    if config_path and config_path.exists():
+    if config_path:
         print(f"\nLoading config from: {config_path}")
         config = configparser.ConfigParser()
-        config.read(config_path)
+        try:
+            # Not config.read(), which skips a file it cannot open. Going on
+            # without the pins would build the latest releases.
+            with open(config_path) as config_file:
+                config.read_file(config_file)
+        except OSError as e:
+            print(f"Error: cannot read config file: {e}", file=sys.stderr)
+            sys.exit(1)
         if "versions" in config:
             for key, value in config["versions"].items():
                 if key in detectors:
